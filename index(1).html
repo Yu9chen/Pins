@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PinChen 編輯器</title>
+<style>
+:root{color-scheme:light dark;--pin:color-mix(in srgb,#7c6fd6 24%,Canvas);--card:color-mix(in srgb,CanvasText 7%,Canvas)}
+body{font-family:system-ui,"Noto Sans TC",sans-serif;max-width:720px;margin:0 auto;padding:16px 16px 80px}
+h1{font-size:22px;margin:8px 0}h2{font-size:15px;opacity:.7;margin:24px 4px 4px}
+.row{display:flex;gap:8px;margin:8px 0;align-items:center}
+input,textarea,button{font:inherit;padding:8px 12px;border-radius:12px;border:1px solid color-mix(in srgb,CanvasText 25%,Canvas);background:Canvas;color:CanvasText}
+input,textarea{flex:1;min-width:0;width:100%;box-sizing:border-box}textarea{resize:vertical;min-height:56px}
+button{cursor:pointer}button.main{background:#7c6fd6;color:#fff;border-color:transparent}
+.card{background:var(--card);border-radius:22px;padding:14px 16px;margin:10px 0}.card.pinned{background:var(--pin)}
+.head{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:13px;opacity:.8;margin-bottom:8px}
+.title{font-weight:700;margin-bottom:2px}.text{white-space:pre-wrap;word-break:break-word}
+#status{opacity:.75;min-height:1.5em}#bar{position:fixed;left:0;right:0;bottom:0;padding:10px 16px;background:Canvas;border-top:1px solid color-mix(in srgb,CanvasText 15%,Canvas)}
+#bar .in{max-width:720px;margin:0 auto;display:flex;gap:8px;align-items:center}#bar span{flex:1;font-size:13px;opacity:.75}
+</style>
+</head>
+<body>
+<h1>PinChen 編輯器</h1>
+<div id="setup">
+  <div class="row"><input id="cid" placeholder="貼上 Google 網頁用戶端 ID"></div>
+  <div class="row"><input id="folder" placeholder="雲端硬碟資料夾名稱" value="PinChen"><button class="main" id="login">用 Google 登入</button></div>
+</div>
+<p id="status">請先登入</p>
+<main id="main" hidden>
+  <form id="form" class="card">
+    <div class="row"><input id="newTitle" placeholder="標題（可不填）"></div>
+    <div class="row"><textarea id="newText" placeholder="內容"></textarea></div>
+    <div class="row"><button class="main">新增並釘選</button></div>
+  </form>
+  <h2>釘選中</h2><div id="active"></div>
+  <h2 id="hh">歷史（只能看，可以按釘選）</h2><div id="history"></div>
+  <div class="row"><button id="more" hidden>顯示更多</button></div>
+</main>
+<div id="bar" hidden><div class="in"><span id="dirty"></span><button id="reload">重新讀取</button><button class="main" id="save">存成新快照</button></div></div>
+<script src="https://accounts.google.com/gsi/client" async></script>
+<script>
+const SCOPE = 'https://www.googleapis.com/auth/drive';
+const KEEP = 3 * 24 * 60 * 60 * 1000;
+const API = 'https://www.googleapis.com/drive/v3/files';
+const $ = id => document.getElementById(id);
+let token = '', folderId = '', items = [], dirty = false, shown = 100, queue = Promise.resolve();
+
+const say = s => { $('status').textContent = s; };
+const alive = p => p.pinned || Date.now() - p.created < KEEP;
+const store = {
+  get: k => { try { return localStorage.getItem(k) || ''; } catch { return ''; } },
+  set: (k, v) => { try { localStorage.setItem(k, v); } catch {} }
+};
+$('cid').value = store.get('cid');
+if (store.get('folder')) $('folder').value = store.get('folder');
+
+function setDirty(v) {
+  dirty = v;
+  $('dirty').textContent = v ? '有還沒存檔的修改' : '';
+}
+window.addEventListener('beforeunload', e => { if (dirty) { e.preventDefault(); e.returnValue = ''; } });
+
+function run(task) {
+  queue = queue.then(task).catch(e => say('發生問題：' + e.message));
+}
+
+async function api(url, options = {}) {
+  const res = await fetch(url, { ...options, cache: 'no-store',
+    headers: { Authorization: 'Bearer ' + token, ...options.headers } });
+  if (res.status === 401) throw new Error('登入已過期，請重新按「用 Google 登入」');
+  if (!res.ok) throw new Error('雲端硬碟回應 ' + res.status + ' ' + (await res.text()).slice(0, 200));
+  return res;
+}
+
+const list = async q => (await (await api(API + '?pageSize=20&orderBy=modifiedTime%20desc&fields=files(id,name,parents)&q=' +
+  encodeURIComponent(q))).json()).files;
+
+function parse(raw) {
+  const root = JSON.parse(raw.replace(/^\uFEFF/, ''));
+  let out;
+  if (Array.isArray(root.items)) {
+    out = root.items.map(o => ({ id: String(o.id), kind: o.kind || 'note', pkg: o.pkg || '', app: o.app || '筆記',
+      title: o.title || '', text: o.text || '', created: Number(o.created), updated: Number(o.updated), pinned: !!o.pinned }));
+  } else if (Array.isArray(root.pins)) {
+    out = root.pins.map(o => ({ id: String(o.id), kind: 'note', pkg: '', app: '筆記', title: '',
+      text: String(o.text), created: Number(o.updatedAt), updated: Number(o.updatedAt), pinned: !!o.pinned }));
+  } else throw new Error('格式不符');
+  if (!out.every(p => Number.isFinite(p.created) && Number.isFinite(p.updated))) throw new Error('格式不符');
+  return out;
+}
+
+// 找資料夾裡最新的 pins*.json
+async function load() {
+  const name = $('folder').value.trim() || 'PinChen';
+  store.set('folder', name);
+  const folders = await list(`name='${name.replace(/['\\]/g, '\\$&')}' and mimeType='application/vnd.google-apps.folder' and trashed=false`);
+  if (!folders.length) throw new Error(`雲端硬碟裡找不到「${name}」資料夾`);
+  const parents = folders.map(f => `'${f.id}' in parents`).join(' or ');
+  const files = await list(`(${parents}) and trashed=false and name contains 'pins' and mimeType != 'application/vnd.google-apps.folder'`);
+  folderId = files.length ? files[0].parents[0] : folders[0].id;
+  items = [];
+  if (files.length) {
+    const raw = await (await api(`${API}/${files[0].id}?alt=media`)).text();
+    items = parse(raw).filter(alive);
+    say(`已讀取 ${files[0].name}（${items.length} 則）`);
+  } else say('資料夾裡還沒有備份檔，可以新增後存成第一份');
+  setDirty(false);
+  shown = 100;
+  render();
+}
+
+function stamp() {
+  const d = new Date(), p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`;
+}
+
+async function save() {
+  const name = `pins-${stamp()}-pc.json`;
+  const content = JSON.stringify({ version: 2, savedAt: Date.now(), items });
+  const boundary = 'pinchen' + Math.random().toString(36).slice(2);
+  const meta = JSON.stringify({ name, mimeType: 'application/json', parents: [folderId] });
+  const body = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${meta}\r\n` +
+    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${content}\r\n--${boundary}--`;
+  await api('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart',
+    { method: 'POST', headers: { 'Content-Type': 'multipart/related; boundary=' + boundary }, body });
+  setDirty(false);
+  say(`已存成 ${name}。到手機按「上傳」選這個檔案，再選「合併」`);
+}
+
+function el(tag, props = {}, ...kids) {
+  const e = Object.assign(document.createElement(tag), props);
+  kids.forEach(k => e.append(k));
+  return e;
+}
+const ago = t => {
+  const d = Date.now() - t;
+  if (d < 6e4) return '剛剛';
+  if (d < 36e5) return Math.floor(d / 6e4) + ' 分鐘前';
+  if (d < 864e5) return Math.floor(d / 36e5) + ' 小時前';
+  return new Date(t).toLocaleString('zh-TW', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+};
+
+function touch(p, change) { Object.assign(p, change, { updated: Date.now() }); setDirty(true); }
+
+function unpin(p) {
+  if (Date.now() - p.created >= KEEP) {
+    if (!confirm('這則已經超過 3 天，取消釘選後會從這份快照移除（雲端舊備份還在）。繼續？')) return;
+    items = items.filter(x => x !== p);
+    setDirty(true);
+  } else touch(p, { pinned: false });
+  render();
+}
+
+function card(p) {
+  const btn = el('button', { textContent: p.pinned ? '取消釘選' : '釘選' });
+  btn.onclick = () => { if (p.pinned) unpin(p); else { touch(p, { pinned: true }); render(); } };
+  const head = el('div', { className: 'head' }, el('span', { textContent: `${p.app} · ${ago(p.created)}` }), btn);
+  const c = el('div', { className: 'card' + (p.pinned ? ' pinned' : '') }, head);
+  if (p.kind === 'note') {
+    const t = el('input', { value: p.title, placeholder: '標題（可不填）' });
+    const x = el('textarea', { value: p.text, placeholder: '內容' });
+    t.onchange = () => touch(p, { title: t.value });
+    x.onchange = () => touch(p, { text: x.value });
+    c.append(el('div', { className: 'row' }, t), el('div', { className: 'row' }, x));
+  } else {
+    if (p.title) c.append(el('div', { className: 'title', textContent: p.title }));
+    c.append(el('div', { className: 'text', textContent: p.text }));
+  }
+  return c;
+}
+
+function render() {
+  // 正在輸入時不重畫，免得游標跑掉
+  const a = document.activeElement;
+  if (a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA') && a.closest('.card') && a.id === '') a.blur();
+  $('active').replaceChildren(...items.filter(p => p.pinned).sort((x, y) => y.updated - x.updated).map(card));
+  const hist = items.filter(p => !p.pinned).sort((x, y) => y.created - x.created);
+  $('hh').textContent = `歷史（${hist.length} 則，只能看，可以按釘選）`;
+  $('history').replaceChildren(...hist.slice(0, shown).map(card));
+  $('more').hidden = hist.length <= shown;
+}
+
+$('more').onclick = () => { shown += 100; render(); };
+$('form').onsubmit = e => {
+  e.preventDefault();
+  const title = $('newTitle').value.trim(), text = $('newText').value.trim();
+  if (!title && !text) return;
+  const now = Date.now();
+  items.push({ id: crypto.randomUUID(), kind: 'note', pkg: '', app: '筆記', title, text, created: now, updated: now, pinned: true });
+  $('newTitle').value = ''; $('newText').value = '';
+  setDirty(true); render();
+};
+$('save').onclick = () => run(save);
+$('reload').onclick = () => { if (!dirty || confirm('有還沒存的修改，重新讀取會放棄它們。繼續？')) run(load); };
+
+$('login').onclick = () => {
+  const id = $('cid').value.trim();
+  if (!id) return say('請先貼上用戶端 ID');
+  if (!window.google) return say('Google 登入元件還沒載入，請稍後再按');
+  store.set('cid', id);
+  google.accounts.oauth2.initTokenClient({
+    client_id: id, scope: SCOPE,
+    callback: r => {
+      if (!r.access_token) return say('登入失敗');
+      if (!google.accounts.oauth2.hasGrantedAllScopes(r, SCOPE)) return say('請重新登入，並勾選雲端硬碟權限');
+      token = r.access_token;
+      say('讀取中…');
+      run(async () => { await load(); $('main').hidden = false; $('bar').hidden = false; });
+    },
+    error_callback: e => say('登入沒有完成：' + e.type)
+  }).requestAccessToken();
+};
+</script>
+</body>
+</html>
