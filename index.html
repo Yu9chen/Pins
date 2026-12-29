@@ -5,18 +5,30 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>PinChen 編輯器</title>
 <style>
-:root{color-scheme:light dark;--pin:color-mix(in srgb,#7c6fd6 24%,Canvas);--card:color-mix(in srgb,CanvasText 7%,Canvas)}
-body{font-family:system-ui,"Noto Sans TC",sans-serif;max-width:720px;margin:0 auto;padding:16px 16px 80px}
+:root{color-scheme:light dark;--pin:color-mix(in srgb,#7c6fd6 24%,Canvas);--card:color-mix(in srgb,CanvasText 7%,Canvas);--ok:#1a8a4a;--bad:#d33}
+@media (prefers-color-scheme:dark){:root{--ok:#4cd68a;--bad:#ff7b72}}
+body{font-family:system-ui,"Noto Sans TC",sans-serif;max-width:720px;margin:0 auto;padding:16px 16px 96px}
 h1{font-size:22px;margin:8px 0}h2{font-size:15px;opacity:.7;margin:24px 4px 4px}
 .row{display:flex;gap:8px;margin:8px 0;align-items:center}
 input,textarea,button{font:inherit;padding:8px 12px;border-radius:12px;border:1px solid color-mix(in srgb,CanvasText 25%,Canvas);background:Canvas;color:CanvasText}
 input,textarea{flex:1;min-width:0;width:100%;box-sizing:border-box}textarea{resize:vertical;min-height:56px}
-button{cursor:pointer}button.main{background:#7c6fd6;color:#fff;border-color:transparent}
+button{cursor:pointer;position:relative;overflow:hidden;transition:transform .1s ease,filter .1s ease,opacity .2s ease;-webkit-tap-highlight-color:transparent}
+button.main{background:#7c6fd6;color:#fff;border-color:transparent}
+button:active{transform:scale(.93);filter:brightness(.86)}
+button:disabled{opacity:.55;cursor:default}
+.rip{position:absolute;border-radius:50%;background:currentColor;opacity:.28;transform:scale(0);animation:rip .55s ease-out forwards;pointer-events:none}
+@keyframes rip{to{transform:scale(1);opacity:0}}
 .card{background:var(--card);border-radius:22px;padding:14px 16px;margin:10px 0}.card.pinned{background:var(--pin)}
+.flash{animation:flash 1.3s ease-out}
+@keyframes flash{0%{opacity:0;transform:translateY(-16px);box-shadow:0 0 0 3px #7c6fd6}30%{opacity:1;transform:none}100%{box-shadow:0 0 0 3px transparent}}
 .head{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:13px;opacity:.8;margin-bottom:8px}
 .title{font-weight:700;margin-bottom:2px}.text{white-space:pre-wrap;word-break:break-word}
-#status{opacity:.75;min-height:1.5em}#bar{position:fixed;left:0;right:0;bottom:0;padding:10px 16px;background:Canvas;border-top:1px solid color-mix(in srgb,CanvasText 15%,Canvas)}
-#bar .in{max-width:720px;margin:0 auto;display:flex;gap:8px;align-items:center}#bar span{flex:1;font-size:13px;opacity:.75}
+#status{opacity:.75;min-height:1.5em}
+#bar{position:fixed;left:0;right:0;bottom:0;padding:10px 16px;background:Canvas;border-top:1px solid color-mix(in srgb,CanvasText 15%,Canvas)}
+#bar .in{max-width:720px;margin:0 auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+#info{flex:1;min-width:150px;font-size:13px;display:flex;flex-direction:column;gap:2px}
+#sync{font-weight:600}#sync.ok{color:var(--ok)}#sync.err{color:var(--bad)}#sync.busy{opacity:.75}
+#dirty{opacity:.7}
 </style>
 </head>
 <body>
@@ -36,17 +48,28 @@ button{cursor:pointer}button.main{background:#7c6fd6;color:#fff;border-color:tra
   <h2 id="hh">歷史（只能看，可以按釘選）</h2><div id="history"></div>
   <div class="row"><button id="more" hidden>顯示更多</button></div>
 </main>
-<div id="bar" hidden><div class="in"><span id="dirty"></span><button id="reload">重新讀取</button><button class="main" id="save">存成新快照</button></div></div>
+<div id="bar" hidden><div class="in">
+  <div id="info"><span id="sync"></span><span id="dirty"></span></div>
+  <button id="retry" hidden>重試</button>
+  <button id="snap">另存新快照</button>
+  <button class="main" id="syncnow">立即同步</button>
+</div></div>
 <script src="https://accounts.google.com/gsi/client" async></script>
 <script>
 const SCOPE = 'https://www.googleapis.com/auth/drive';
 const KEEP = 3 * 24 * 60 * 60 * 1000;
 const API = 'https://www.googleapis.com/drive/v3/files';
+const UPLOAD = 'https://www.googleapis.com/upload/drive/v3/files';
+const SAVE_DELAY = 5000;   // 改完停 5 秒沒動才自動存
+const POLL_EVERY = 30000;  // 每 30 秒看一次雲端有沒有更新的檔案
 const $ = id => document.getElementById(id);
-let token = '', folderId = '', items = [], dirty = false, shown = 100, queue = Promise.resolve();
+let token = '', tc = null, cbOk = null, cbErr = null;
+let folderId = '', items = [], dirty = false, rev = 0, shown = 100;
+let queue = Promise.resolve(), sessionFileId = '', seenKey = '', flashId = '', pendingRender = false, saveTimer = 0;
 
 const say = s => { $('status').textContent = s; };
 const alive = p => p.pinned || Date.now() - p.created < KEEP;
+const clock = () => new Date().toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit' });
 const store = {
   get: k => { try { return localStorage.getItem(k) || ''; } catch { return ''; } },
   set: (k, v) => { try { localStorage.setItem(k, v); } catch {} }
@@ -54,25 +77,63 @@ const store = {
 $('cid').value = store.get('cid');
 if (store.get('folder')) $('folder').value = store.get('folder');
 
+// ---------- 狀態顯示 ----------
+function setSync(kind, msg) {
+  const s = $('sync');
+  s.className = kind; s.textContent = msg;
+  $('retry').hidden = kind !== 'err';
+}
 function setDirty(v) {
   dirty = v;
-  $('dirty').textContent = v ? '有還沒存檔的修改' : '';
+  if (v) { rev++; scheduleSave(); }
+  $('dirty').textContent = v ? '有還沒同步的修改（5 秒後自動存）' : '';
 }
 window.addEventListener('beforeunload', e => { if (dirty) { e.preventDefault(); e.returnValue = ''; } });
 
+// ---------- 排隊執行（一次只做一件雲端的事）----------
 function run(task) {
-  queue = queue.then(task).catch(e => say('發生問題：' + e.message));
+  queue = queue.then(task).catch(e => setSync('err', '✗ 失敗：' + e.message));
+  return queue;
+}
+// 按鈕觸發的工作：按鈕變「…中」並暫時不能按，做完顯示 ✓ 或 ✗
+function sync(label, fn, btn) {
+  return run(async () => {
+    const old = btn && btn.textContent;
+    if (btn) { btn.disabled = true; btn.textContent = label + '…'; }
+    setSync('busy', label + '…');
+    try {
+      const msg = await fn();
+      setSync('ok', msg || '✓ 已同步 ' + clock());
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = old; }
+    }
+  });
 }
 
-async function api(url, options = {}) {
+// ---------- 登入與 API ----------
+function refreshToken() {
+  return new Promise((resolve, reject) => {
+    if (!tc) return reject(new Error('請按「用 Google 登入」'));
+    const t = setTimeout(() => { token = ''; reject(new Error('登入過期，請按「用 Google 登入」')); }, 15000);
+    cbOk = r => { clearTimeout(t); if (r.access_token) { token = r.access_token; resolve(); } else { token = ''; reject(new Error('登入過期，請按「用 Google 登入」')); } };
+    cbErr = () => { clearTimeout(t); token = ''; reject(new Error('登入過期，請按「用 Google 登入」')); };
+    tc.requestAccessToken({ prompt: '' });
+  });
+}
+
+async function api(url, options = {}, retry = true) {
   const res = await fetch(url, { ...options, cache: 'no-store',
     headers: { Authorization: 'Bearer ' + token, ...options.headers } });
-  if (res.status === 401) throw new Error('登入已過期，請重新按「用 Google 登入」');
+  if (res.status === 401) {
+    if (!retry) throw new Error('登入已過期，請重新按「用 Google 登入」');
+    await refreshToken();            // Google 的登入每小時過期，先試著靜默續期
+    return api(url, options, false);
+  }
   if (!res.ok) throw new Error('雲端硬碟回應 ' + res.status + ' ' + (await res.text()).slice(0, 200));
   return res;
 }
 
-const list = async q => (await (await api(API + '?pageSize=20&orderBy=modifiedTime%20desc&fields=files(id,name,parents)&q=' +
+const list = async q => (await (await api(API + '?pageSize=20&orderBy=modifiedTime%20desc&fields=files(id,name,parents,modifiedTime)&q=' +
   encodeURIComponent(q))).json()).files;
 
 function parse(raw) {
@@ -89,24 +150,57 @@ function parse(raw) {
   return out;
 }
 
-// 找資料夾裡最新的 pins*.json
-async function load() {
+// 合併：沒有的新增、較新的蓋掉舊的，不會刪東西（跟手機的規則一樣）。回傳有幾則變動
+function mergeIn(incoming) {
+  const byId = new Map(items.map(p => [p.id, p]));
+  let n = 0;
+  for (const o of incoming) {
+    const mine = byId.get(o.id);
+    if (!mine) { if (alive(o)) { items.push(o); n++; } }
+    else if (o.updated > mine.updated) { Object.assign(mine, o); n++; }
+  }
+  return n;
+}
+
+async function findNewest() {
   const name = $('folder').value.trim() || 'PinChen';
   store.set('folder', name);
   const folders = await list(`name='${name.replace(/['\\]/g, '\\$&')}' and mimeType='application/vnd.google-apps.folder' and trashed=false`);
   if (!folders.length) throw new Error(`雲端硬碟裡找不到「${name}」資料夾`);
   const parents = folders.map(f => `'${f.id}' in parents`).join(' or ');
   const files = await list(`(${parents}) and trashed=false and name contains 'pins' and mimeType != 'application/vnd.google-apps.folder'`);
-  folderId = files.length ? files[0].parents[0] : folders[0].id;
-  items = [];
-  if (files.length) {
-    const raw = await (await api(`${API}/${files[0].id}?alt=media`)).text();
+  const file = files[0] || null;
+  folderId = file ? file.parents[0] : (folderId || folders[0].id);
+  return file;
+}
+
+// 第一次讀取
+async function load() {
+  const file = await findNewest();
+  items = []; sessionFileId = ''; seenKey = '';
+  if (file) {
+    const raw = await (await api(`${API}/${file.id}?alt=media`)).text();
     items = parse(raw).filter(alive);
-    say(`已讀取 ${files[0].name}（${items.length} 則）`);
+    seenKey = file.id + file.modifiedTime;
+    say(`已讀取 ${file.name}（${items.length} 則）`);
   } else say('資料夾裡還沒有備份檔，可以新增後存成第一份');
   setDirty(false);
   shown = 100;
   render();
+}
+
+// 看雲端有沒有更新的檔案（手機存的），有就合併進來。回傳變動幾則
+async function pull() {
+  const file = await findNewest();
+  if (!file) return 0;
+  const key = file.id + file.modifiedTime;
+  if (file.id === sessionFileId) { seenKey = key; return 0; }   // 最新的是我自己存的那份
+  if (key === seenKey) return 0;
+  const raw = await (await api(`${API}/${file.id}?alt=media`)).text();
+  const n = mergeIn(parse(raw));
+  seenKey = key;
+  if (n) refreshView();
+  return n;
 }
 
 function stamp() {
@@ -114,19 +208,62 @@ function stamp() {
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`;
 }
 
-async function save() {
-  const name = `pins-${stamp()}-pc.json`;
+// 存檔。同一次編輯期間一直更新「同一個」檔案；newFile=true 才另開新檔
+async function save(newFile) {
+  if (!folderId) throw new Error('還沒讀取過資料夾');
+  if (newFile) sessionFileId = '';
+  const r = rev;
   const content = JSON.stringify({ version: 2, savedAt: Date.now(), items });
-  const boundary = 'pinchen' + Math.random().toString(36).slice(2);
-  const meta = JSON.stringify({ name, mimeType: 'application/json', parents: [folderId] });
-  const body = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${meta}\r\n` +
-    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${content}\r\n--${boundary}--`;
-  await api('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart',
-    { method: 'POST', headers: { 'Content-Type': 'multipart/related; boundary=' + boundary }, body });
-  setDirty(false);
-  say(`已存成 ${name}。到手機按「上傳」選這個檔案，再選「合併」`);
+  let name = '';
+  const create = async () => {
+    name = `pins-${stamp()}-pc.json`;
+    const boundary = 'pinchen' + Math.random().toString(36).slice(2);
+    const meta = JSON.stringify({ name, mimeType: 'application/json', parents: [folderId] });
+    const body = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${meta}\r\n` +
+      `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${content}\r\n--${boundary}--`;
+    return (await api(UPLOAD + '?uploadType=multipart&fields=id,modifiedTime',
+      { method: 'POST', headers: { 'Content-Type': 'multipart/related; boundary=' + boundary }, body })).json();
+  };
+  let o;
+  if (sessionFileId) {
+    try {
+      o = await (await api(`${UPLOAD}/${sessionFileId}?uploadType=media&fields=id,name,modifiedTime`,
+        { method: 'PATCH', headers: { 'Content-Type': 'application/json; charset=UTF-8' }, body: content })).json();
+      name = o.name || name;
+    } catch (e) {
+      if (!String(e.message).includes(' 404 ')) throw e;   // 檔案被你在雲端刪掉了：重新建一個
+      o = await create();
+    }
+  } else o = await create();
+  sessionFileId = o.id;
+  if (rev === r) setDirty(false);   // 存的途中又改了的話，維持「有修改」
+  return name;
 }
 
+// ---------- 自動存檔、自動抓更新 ----------
+function scheduleSave() {
+  clearTimeout(saveTimer);
+  if (!token || !folderId) return;
+  saveTimer = setTimeout(() => sync('儲存中', async () => {
+    if (!dirty) return;
+    await pull();            // 先把手機那邊的新東西併進來，再存，避免蓋掉
+    await save(false);
+  }), SAVE_DELAY);
+}
+
+function poll(manual) {
+  return run(async () => {
+    if (!token || !folderId) return;
+    if (manual) setSync('busy', '同步中…');
+    const n = await pull();
+    if (n) setSync('ok', `✓ 已合併手機的更新（${n} 則） ${clock()}`);
+    else if (manual || $('sync').className === 'err') setSync('ok', '✓ 已是最新 ' + clock());
+  });
+}
+setInterval(() => { if (token && !document.hidden) poll(false); }, POLL_EVERY);
+document.addEventListener('visibilitychange', () => { if (!document.hidden && token) poll(false); });
+
+// ---------- 畫面 ----------
 function el(tag, props = {}, ...kids) {
   const e = Object.assign(document.createElement(tag), props);
   kids.forEach(k => e.append(k));
@@ -142,25 +279,38 @@ const ago = t => {
 
 function touch(p, change) { Object.assign(p, change, { updated: Date.now() }); setDirty(true); }
 
-function unpin(p) {
-  if (Date.now() - p.created >= KEEP) {
-    if (!confirm('這則已經超過 3 天，取消釘選後會從這份快照移除（雲端舊備份還在）。繼續？')) return;
-    items = items.filter(x => x !== p);
-    setDirty(true);
-  } else touch(p, { pinned: false });
-  render();
+// 卡片往右滑出、淡掉、收起來，結束再執行 done
+function leave(c, done) {
+  c.style.overflow = 'hidden';
+  c.style.maxHeight = c.offsetHeight + 'px';
+  void c.offsetHeight;
+  c.style.transition = 'all .3s ease';
+  Object.assign(c.style, { opacity: '0', transform: 'translateX(60px)', maxHeight: '0',
+    paddingTop: '0', paddingBottom: '0', marginTop: '0', marginBottom: '0' });
+  setTimeout(done, 300);
 }
+
+// 取消釘選：一律移到歷史，時間換成現在（在歷史裡再保留 3 天），不會被刪掉、也不用確認
+function unpin(p) { touch(p, { pinned: false, created: Date.now() }); }
 
 function card(p) {
   const btn = el('button', { textContent: p.pinned ? '取消釘選' : '釘選' });
-  btn.onclick = () => { if (p.pinned) unpin(p); else { touch(p, { pinned: true }); render(); } };
   const head = el('div', { className: 'head' }, el('span', { textContent: `${p.app} · ${ago(p.created)}` }), btn);
   const c = el('div', { className: 'card' + (p.pinned ? ' pinned' : '') }, head);
+  c.dataset.id = p.id;
+  btn.onclick = () => {
+    btn.disabled = true;
+    leave(c, () => {
+      flashId = p.id;
+      if (p.pinned) unpin(p); else touch(p, { pinned: true });
+      render();
+    });
+  };
   if (p.kind === 'note') {
     const t = el('input', { value: p.title, placeholder: '標題（可不填）' });
     const x = el('textarea', { value: p.text, placeholder: '內容' });
-    t.onchange = () => touch(p, { title: t.value });
-    x.onchange = () => touch(p, { text: x.value });
+    t.oninput = () => touch(p, { title: t.value });
+    x.oninput = () => touch(p, { text: x.value });
     c.append(el('div', { className: 'row' }, t), el('div', { className: 'row' }, x));
   } else {
     if (p.title) c.append(el('div', { className: 'title', textContent: p.title }));
@@ -178,37 +328,86 @@ function render() {
   $('hh').textContent = `歷史（${hist.length} 則，只能看，可以按釘選）`;
   $('history').replaceChildren(...hist.slice(0, shown).map(card));
   $('more').hidden = hist.length <= shown;
+  if (flashId) {
+    const e = document.querySelector(`[data-id="${CSS.escape(flashId)}"]`);
+    if (e) { e.classList.add('flash'); e.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }
+    flashId = '';
+  }
 }
+
+// 雲端合併進來之後重畫；你正在打字的話等你離開輸入框再畫
+function refreshView() {
+  const a = document.activeElement;
+  if (a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA') && a.closest('.card')) pendingRender = true;
+  else render();
+}
+document.addEventListener('focusout', () => { if (pendingRender) { pendingRender = false; setTimeout(render, 0); } });
+
+// 按下去的水波紋
+document.addEventListener('pointerdown', e => {
+  const b = e.target.closest && e.target.closest('button');
+  if (!b || b.disabled) return;
+  const r = b.getBoundingClientRect(), s = Math.max(r.width, r.height) * 2;
+  const d = document.createElement('span');
+  d.className = 'rip';
+  d.style.cssText = `width:${s}px;height:${s}px;left:${e.clientX - r.left - s / 2}px;top:${e.clientY - r.top - s / 2}px`;
+  b.append(d);
+  setTimeout(() => d.remove(), 600);
+});
 
 $('more').onclick = () => { shown += 100; render(); };
 $('form').onsubmit = e => {
   e.preventDefault();
   const title = $('newTitle').value.trim(), text = $('newText').value.trim();
   if (!title && !text) return;
-  const now = Date.now();
-  items.push({ id: crypto.randomUUID(), kind: 'note', pkg: '', app: '筆記', title, text, created: now, updated: now, pinned: true });
+  const now = Date.now(), id = crypto.randomUUID();
+  items.push({ id, kind: 'note', pkg: '', app: '筆記', title, text, created: now, updated: now, pinned: true });
   $('newTitle').value = ''; $('newText').value = '';
+  flashId = id;
   setDirty(true); render();
 };
-$('save').onclick = () => run(save);
-$('reload').onclick = () => { if (!dirty || confirm('有還沒存的修改，重新讀取會放棄它們。繼續？')) run(load); };
+
+// 立即同步：先抓雲端的合併進來，有修改就存
+$('syncnow').onclick = () => sync('同步中', async () => {
+  const n = await pull();
+  if (dirty) { const name = await save(false); return `✓ 已同步 ${clock()}（存成 ${name}${n ? `，併入 ${n} 則` : ''}）`; }
+  return n ? `✓ 已合併手機的更新（${n} 則） ${clock()}` : '✓ 已是最新 ' + clock();
+}, $('syncnow'));
+// 另存新快照：另外存成一個新檔案，當作一個還原點
+$('snap').onclick = () => sync('儲存中', async () => {
+  await pull();
+  const name = await save(true);
+  return `✓ 已另存 ${name}`;
+}, $('snap'));
+$('retry').onclick = () => sync('重試中', async () => {
+  const n = await pull();
+  if (dirty) await save(false);
+  return n ? `✓ 已合併手機的更新（${n} 則） ${clock()}` : '✓ 已同步 ' + clock();
+}, $('retry'));
 
 $('login').onclick = () => {
   const id = $('cid').value.trim();
   if (!id) return say('請先貼上用戶端 ID');
   if (!window.google) return say('Google 登入元件還沒載入，請稍後再按');
   store.set('cid', id);
-  google.accounts.oauth2.initTokenClient({
+  tc = google.accounts.oauth2.initTokenClient({
     client_id: id, scope: SCOPE,
-    callback: r => {
-      if (!r.access_token) return say('登入失敗');
-      if (!google.accounts.oauth2.hasGrantedAllScopes(r, SCOPE)) return say('請重新登入，並勾選雲端硬碟權限');
-      token = r.access_token;
-      say('讀取中…');
-      run(async () => { await load(); $('main').hidden = false; $('bar').hidden = false; });
-    },
-    error_callback: e => say('登入沒有完成：' + e.type)
-  }).requestAccessToken();
+    callback: r => cbOk && cbOk(r),
+    error_callback: e => cbErr && cbErr(e)
+  });
+  cbOk = r => {
+    if (!r.access_token) return say('登入失敗');
+    if (!google.accounts.oauth2.hasGrantedAllScopes(r, SCOPE)) return say('請重新登入，並勾選雲端硬碟權限');
+    token = r.access_token;
+    say('讀取中…');
+    sync('讀取中', async () => {
+      await load();
+      $('main').hidden = false; $('bar').hidden = false;
+      return '✓ 已連線 ' + clock();
+    });
+  };
+  cbErr = e => say('登入沒有完成：' + e.type);
+  tc.requestAccessToken();
 };
 </script>
 </body>
